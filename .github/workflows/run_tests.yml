@@ -1,0 +1,155 @@
+name: Run Tests
+run-name: Run Tests - ${{ inputs.test_tag }} by @${{ github.actor }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch_name:
+        description: Branch to check out in the UI, API, and E2E repositories
+        required: true
+        default: develop
+        type: string
+      test_tag:
+        description: Test tag to execute
+        required: true
+        default: smoke
+        type: choice
+        options:
+          - smoke
+          - regression
+      seed_products:
+        description: Seed the products table
+        required: true
+        default: true
+        type: boolean
+      seed_orders:
+        description: Seed the orders table
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  run-tests:
+    runs-on: ubuntu-latest
+    env:
+      TEST_TAG: ${{ inputs.test_tag }}
+      SEED_PRODUCTS: ${{ inputs.seed_products }}
+      SEED_ORDERS: ${{ inputs.seed_orders }}
+      POSTGRES_DB: mydb
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Normalize branch name
+        id: normalize-branch
+        env:
+          BRANCH_NAME: ${{ inputs.branch_name }}
+        run: |
+          branch_name="${BRANCH_NAME#"${BRANCH_NAME%%[![:space:]]*}"}"
+          branch_name="${branch_name%"${branch_name##*[![:space:]]}"}"
+
+          if [ -z "$branch_name" ] || ! git check-ref-format --branch "$branch_name" >/dev/null; then
+            echo "branch_name must contain a valid Git branch name."
+            exit 1
+          fi
+
+          printf 'branch_name=%s\n' "$branch_name" >> "$GITHUB_OUTPUT"
+
+      - name: Check out UI repository
+        uses: actions/checkout@v4
+        with:
+          repository: ElBlad/curso_deploy_ui
+          ref: ${{ steps.normalize-branch.outputs.branch_name }}
+          path: ui
+          token: ${{ secrets.REPOSITORIES_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Check out API repository
+        uses: actions/checkout@v4
+        with:
+          repository: ElBlad/curso_deploy_api
+          ref: ${{ steps.normalize-branch.outputs.branch_name }}
+          path: api
+          token: ${{ secrets.REPOSITORIES_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Check out E2E repository
+        uses: actions/checkout@v4
+        with:
+          repository: ElBlad/curso_deploy_e2e
+          ref: ${{ steps.normalize-branch.outputs.branch_name }}
+          path: e2e
+          token: ${{ secrets.REPOSITORIES_READ_TOKEN }}
+          persist-credentials: false
+
+      - name: Run Docker Compose
+        run: docker compose -f docker-compose.ci.yml up --build -d
+
+      - name: Wait for Playwright tests
+        run: |
+          wait_status=0
+          docker compose -f docker-compose.ci.yml wait playwright || wait_status=$?
+
+          container_id="$(docker compose -f docker-compose.ci.yml ps --all --quiet playwright)"
+          if [ -z "$container_id" ]; then
+            echo "Could not find the Playwright container after it stopped."
+            exit 1
+          fi
+
+          container_status="$(docker inspect --format='{{.State.Status}}' "$container_id")"
+          if [ "$container_status" != "exited" ]; then
+            echo "Playwright did not stop; docker compose wait exited with status $wait_status."
+            exit 1
+          fi
+
+          docker compose -f docker-compose.ci.yml logs --no-color api
+
+          exit_code="$(docker inspect --format='{{.State.ExitCode}}' "$container_id")"
+          echo "Playwright container exit code: $exit_code"
+          if [ "$exit_code" -ne 0 ]; then
+            echo "Playwright tests failed with exit code $exit_code."
+            exit 1
+          elif [ "$wait_status" -ne 0 ]; then
+            echo "docker compose wait failed with status $wait_status although Playwright exited successfully."
+            exit "$wait_status"
+          fi
+
+      - name: Stop Docker Compose
+        if: always()
+        run: docker compose -f docker-compose.ci.yml down --volumes --remove-orphans
+
+      - name: Publish reports on a new branch
+        id: publish_reports
+        if: always()
+        env:
+          REPORT_BRANCH: reports/${{ steps.normalize-branch.outputs.branch_name }}-${{ github.run_id }}
+        run: |
+          if [ ! -d artifacts ] || [ -z "$(find artifacts -type f -print -quit)" ]; then
+            echo "No report files were generated in the artifacts directory."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --orphan "$REPORT_BRANCH"
+          git add -f artifacts/
+          git commit -m "Add test reports for run $GITHUB_RUN_ID"
+          git push origin "$REPORT_BRANCH"
+          echo "report_branch=$REPORT_BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Show reports branch link
+        if: always() && steps.publish_reports.outcome == 'success'
+        env:
+          REPORT_BRANCH: ${{ steps.publish_reports.outputs.report_branch }}
+        run: |
+          report_url="$(python3 -c 'import os, urllib.parse; print("https://github.com/{}/tree/{}".format(os.environ["GITHUB_REPOSITORY"], urllib.parse.quote(os.environ["REPORT_BRANCH"], safe="/")))' )"
+          echo "### Playwright reports" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          echo "[Open the reports branch]($report_url)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Playwright reports::$report_url"
